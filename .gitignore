@@ -41,8 +41,8 @@ Thumbs.db
 .venv/
 __pycache__/
 
-lib/
 assets/
 .fontgen/
 compile_commands.json
 *.pdf
+.trae/

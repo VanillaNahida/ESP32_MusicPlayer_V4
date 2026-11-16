@@ -240,22 +240,31 @@ static volatile bool s_needReload = false; // 是否需要在下一轮重新装�
 /* ==================================================================
    拖动进度条 → 跳转播放位置（seek）
 
-   【为什么 seek 要「重开解码器」而不是调某个 seek() 接口】
+   【两条路：优先让解码器原地跳，跳不了才按字节重载】
 
-   ESPAudio 的解码器**没有**对外暴露跳转能力：
-     · AudioGenerator 基类里根本没有 seek() 虚函数，只有 begin/loop/stop；
-     · 各解码器内部确实有 file->seek()，但那都是它自己为了回退读取位置
-       用的（如 MP3 读 Xing 头后回退、FLAC 的 seek_cb 回调），
-       不对调用方开放，也没法用来做「跳到第 N 秒」。
-   要在帧级跳转就得改 vendored 的三个解码器（还要处理 mad_synth 内部
-   状态、Xing 头已消费、FLAC 的 decoder state 等），改动面大、回归风险高。
+   (a) 解码器自己会跳的，一律原地跳（不重开文件、不重开解码器）：
+         FLAC —— libFLAC seek_absolute()
+         OGG  —— Tremor ov_time_seek()
+         OPUS —— opusfile op_pcm_seek()
+         M4A  —— 容器帧索引表，直接换帧下标
+       统一入口是 AudioGenerator::seekToMs()（基类虚函数，默认返回 false）。
+       返回 true 表示跳转成功，此时只挪时间基准、不动时长。
 
-   这里采用的做法：**按字节位置重新装载**。
-     目标字节 = 文件大小 × (目标秒数 / 总秒数)
-   然后把文件指针挪到那里，再重建解码器从该处继续解。
-   对 CBR（固定码率）MP3、WAV、FLAC 误差很小（<1 秒）；
-   VBR（可变码率）MP3 因为是按平均码率估算，可能有几秒偏差 ——
-   这是这个方案的已知代价，换来的是零解码器改动。
+   (b) 不会跳的（MP3 / WAV / AAC），退回**按字节位置重新装载**：
+         目标字节 = 文件大小 × (目标毫秒 / 总毫秒)
+       再重建解码器从该处继续解。对 CBR（固定码率）MP3、WAV 误差很小；
+       VBR 的 MP3 因为是按平均码率估算，可能有几秒偏差 —— 已知代价。
+       OGG / OPUS / M4A 若原地跳失败（时长未知等），**不允许**走这条路：
+       它们的 begin() 必须从文件头解析（Ogg 页结构、MP4 的 moov 原子都在
+       开头），跳进中间再重开会直接失败、整首歌没声。所以对这三个格式
+       原地跳失败就是忽略本次拖动（进度条弹回原位，用户能看出不能拖）。
+
+   【为什么不一律按字节重载】
+   容器格式做不到（上面 (b) 的说明）；而且重开会走 audioDoLoadFrom()，
+   那里会把时长清零等元数据回调 —— 但跳转是把文件指针挪到中间，文件头的
+   Xing/STREAMINFO 再也不会被读到，于是时长永远是 0 → 进度条算不出百分比、
+   也再跳不动，表现就是「拖过一次之后进度条彻底卡死」。原地跳不碰文件头，
+   这两个问题都不存在。
 
    【为什么不用命令队列】
    和装载/停止一样属于「重活」，必须由解码任务来做（它会 new/delete
@@ -1154,21 +1163,15 @@ void Music_Loop()
 
   /* 1.6 拖动进度条跳转。
 
-     分两条路：
-       (a) FLAC：用 libFLAC 的 seek_absolute() **原地精确跳转**。
-           不解码器、不重开文件、不动时长 —— 又快又准（精确到采样点）。
-       (b) 其它格式（MP3/WAV/AAC）：解码器没有 seek 能力，
-           退回「按字节位置重新装载」，这是估算，可能有偏差。
+     分两条路（详见文件上方「拖动进度条 → 跳转播放位置」的总说明）：
+       (a) 解码器自带原地跳转能力的（FLAC/OGG/OPUS/M4A）：
+           调 AudioGenerator::seekToMs()，不重开文件、不动时长，精确。
+       (b) 不会跳的（MP3/WAV/AAC）：退回「按字节位置重新装载」，估算值。
 
-     为什么不再一律重开解码器（上一版的错误做法）：
-       重开会走 audioDoLoadFrom()，而那里会把时长清零等元数据回调。
-       但跳转是把文件指针挪到**中间**，文件头部的 Xing/STREAMINFO 再也不会
-       被读到，于是时长永远是 0 → 进度条算不出百分比、也再跳不动，
-       表现就是「拖过一次之后进度条彻底卡死」。
-       另外对 FLAC 来说，硬跳进帧中间会找不到同步码，
-       解码器直接报错退出，又被「哑火重载」逻辑拉回开头 ——
-       这就是「松手后从头开始放」的第二个原因。
-       现在 FLAC 走原地 seek，这两个问题都不存在了。 */
+     原地跳转是本轮改造的重点：它既不碰文件头（时长不会被清零 → 进度条
+     不会「拖过一次就卡死」），也不会硬跳进帧中间（不会出现「跳完就没声 /
+     被哑火重载拉回开头」）。容器的 begin() 必须从文件头解析，所以
+     OGG/OPUS/M4A 原地跳失败时只能忽略本次拖动，不能退回 (b)。 */
   if (!heavyCmd && s_needSeek)
   {
     s_needSeek = false;
@@ -1177,60 +1180,52 @@ void Music_Loop()
       const uint32_t targetMs = s_seekReqMs;
       const uint32_t durMs = (uint32_t)Music_GetDuration() * 1000u;
 
-      /* ---- (a) FLAC：精确 seek，不重开解码器 ---- */
       String lower = s_currentPath;
       lower.toLowerCase();
-      if (lower.endsWith(".flac") && durMs > 0 && s_decRunning)
+
+      /* ---- (a) 解码器原地跳转（FLAC / OGG / OPUS / M4A）----
+         各解码器内部自己完成「定位 + 对齐帧边界 + 重建解码状态」，
+         这里只负责在成功后原子改写时间基准。 */
+      if (durMs > 0 && s_decRunning && s_generator != nullptr &&
+          s_generator->seekToMs(targetMs))
       {
-        AudioGeneratorFLAC *flacGen = (AudioGeneratorFLAC *)s_generator;
-        /* 把时间换算成「第几个采样点」：样本数 = 秒 × 采样率。
-           采样率从输出对象取（解码器 begin 时写在上面）。 */
-        const uint32_t rate = (s_output != nullptr) ? s_output->GetRate() : 0;
-        if (rate > 0)
-        {
-          const uint64_t sample = ((uint64_t)targetMs * (uint64_t)rate) / 1000ULL;
-          if (flacGen->seekToSample(sample))
-          {
-            /* 只挪时间基准，**不动**时长：
-               时长是整首歌的属性，跳转不改变它。
-               ⚠ 这三项必须整组原子改写：UI 线程会同时读它们算进度，
-                 分步写会读到「新 seekBase + 旧 playStart」的撕裂组合，
-                 算出 71574:49 那种下溢值（见 s_timeMux 的说明）。 */
-            portENTER_CRITICAL(&s_timeMux);
-            s_seekBaseMs = targetMs;
-            s_playStartMs = millis();
-            s_pausedMs = 0;
-            s_pauseStartMs = 0;
-            portEXIT_CRITICAL(&s_timeMux);
-            s_decEnded = false;
-            /* 【重置「哑火」计时，但不要动 s_loadRetried】
-               s_loadAudioMs 记的是「本次装载以来累计解出多少音频」。
-               跳转后要从 0 重新累计（新位置是全新的解码过程）。
-               万一跳过去真的解不出声，有下面这层保护兜住：
-               —— 见 s_seekGraceOnce。 */
-            s_loadAudioMs = 0;
-            /* 跳转后第一次「播放结束」直接当正常结束，不做哑火重载：
-               目标若靠近文件尾，可能几十毫秒就播完，那时 s_loadAudioMs
-               还没到 50ms，会被误判成哑火而重载回开头。 */
-            s_seekGraceOnce = true;
-            Serial.printf("[AUDIO] FLAC 精确跳转: %u ms -> 采样点 %llu (采样率 %u)\n",
-                          (unsigned)targetMs, (unsigned long long)sample, (unsigned)rate);
-            vTaskDelay(1);
-            return;
-          }
-          Serial.println("[AUDIO] FLAC seek_absolute 失败，退回字节重载");
-        }
+        /* 只挪时间基准，**不动**时长：
+           时长是整首歌的属性，跳转不改变它。
+           ⚠ 这三项必须整组原子改写：UI 线程会同时读它们算进度，
+             分步写会读到「新 seekBase + 旧 playStart」的撕裂组合，
+             算出 71574:49 那种下溢值（见 s_timeMux 的说明）。 */
+        portENTER_CRITICAL(&s_timeMux);
+        s_seekBaseMs = targetMs;
+        s_playStartMs = millis();
+        s_pausedMs = 0;
+        s_pauseStartMs = 0;
+        portEXIT_CRITICAL(&s_timeMux);
+        s_decEnded = false;
+        /* 【重置「哑火」计时，但不要动 s_loadRetried】
+           s_loadAudioMs 记的是「本次装载以来累计解出多少音频」。
+           跳转后要从 0 重新累计（新位置是全新的解码过程）。
+           万一跳过去真的解不出声，有下面这层保护兜住：
+           —— 见 s_seekGraceOnce。 */
+        s_loadAudioMs = 0;
+        /* 跳转后第一次「播放结束」直接当正常结束，不做哑火重载：
+           目标若靠近文件尾，可能几十毫秒就播完，那时 s_loadAudioMs
+           还没到 50ms，会被误判成哑火而重载回开头。 */
+        s_seekGraceOnce = true;
+        Serial.printf("[AUDIO] 原地跳转成功: %u ms\n", (unsigned)targetMs);
+        vTaskDelay(1);
+        return;
       }
 
-      /* ---- (b0) 容器格式：不支持按字节跳转，明确忽略 ----
+      /* ---- (b0) 容器格式原地跳失败：只能忽略，不能按字节重载 ----
          OGG / OPUS / M4A 的 begin() 必须从**文件头**开始解析
          （Ogg 的页结构、MP4 的 moov 原子都在开头）。而下面 (b) 会把文件
          指针挪到文件中间再重开解码器 —— 对这些格式结果是 begin() 直接失败、
          整首歌彻底没声。与其静默把播放搞坏，不如明确忽略这次拖动
-         （进度条会弹回原位，用户能看出「这个格式不能拖」）。 */
+         （进度条会弹回原位，用户能看出「这个格式暂时拖不了」）。
+         走不到这里的原因通常只有「时长还没解析出来」。 */
       if (lower.endsWith(".ogg") || lower.endsWith(".opus") || lower.endsWith(".m4a"))
       {
-        Serial.println("[AUDIO] 该格式是容器结构，不支持拖动跳转，已忽略本次 seek");
+        Serial.println("[AUDIO] 容器格式原地跳转失败，已忽略本次 seek");
         vTaskDelay(1);
         return;
       }
@@ -2387,8 +2382,9 @@ bool Music_GetAlbumCover(const uint8_t **data, size_t *size, uint32_t *revision)
    用秒做单位在长曲目上（比如 10 分钟）粒度是 1/600，拖动会一跳一跳；
    用毫秒可以让换算无損耗，具体精度由下面的字节换算决定。
 
-   这里只置一个 volatile 意图、立刻返回 —— 真正的重开解码器由解码任务
-   在 Music_Loop() 里做（它会 new/delete 整条解码链，绝不能跨核操作）。 */
+   这里只置一个 volatile 意图、立刻返回 —— 真正的跳转由解码任务在
+   Music_Loop() 里做：支持原地跳的格式调 AudioGenerator::seekToMs()，
+   其余格式才 new/delete 整条解码链。这些操作绝不能跨核做。 */
 void Music_SeekToMs(uint32_t ms)
 {
   /* 夹到有效范围：拖动松手瞬间、或时长刚好在变（切歌）时，
