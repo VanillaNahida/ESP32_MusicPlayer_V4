@@ -85,6 +85,11 @@ static void apply_demo(void)
     lv_label_set_text(ui_MusicTimeLabel1, "01:25");
     lv_label_set_text(ui_MusicTimeLabel2, "04:29");
     lv_bar_set_value(ui_Bar1, 32, LV_ANIM_OFF);
+
+    /* 生成代码默认停在「暂停」态（PlayButton 可见、PauseButton 隐藏），
+     * 真机 playing 时会反过来 —— 这里按正在播放处理，中间键显示暂停图标。 */
+    lv_obj_add_flag(ui_PlayButton, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(ui_PauseButton, LV_OBJ_FLAG_HIDDEN);
     lv_label_set_text(ui_Label2, "正在播放");
 }
 

@@ -79,7 +79,7 @@
        还没加载，内部堆有 160KB 以上）。
        ⚠ lv_mem.c 对 LV_MEM_POOL_ALLOC 的返回值不做判空（会直接
          lv_tlsf_create_with_pool(NULL, size)），所以这里必须保证能拿到内存。 */
-    #if LV_MEM_ADR == 0
+    #if 0 /* host 渲染：走 LVGL 自带静态池，不接 ESP-IDF 的 heap_caps 分配器 */
         #undef LV_MEM_POOL_INCLUDE
         #undef LV_MEM_POOL_ALLOC
         #define LV_MEM_POOL_INCLUDE <esp_heap_caps.h>

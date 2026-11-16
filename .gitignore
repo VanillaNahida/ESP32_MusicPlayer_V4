@@ -46,3 +46,6 @@ assets/
 compile_commands.json
 *.pdf
 .trae/
+
+# 主机端界面渲染器的中间产物（tools/render_ui/build.sh 的输出）
+build/

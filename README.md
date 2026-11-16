@@ -22,9 +22,17 @@
 # 程序界面
 
 > [!NOTE]
-> 这个仓库目前**没有提交实拍图**：`assets/` 里有字体预览图但被 `.gitignore` 忽略，放在 README 里会 404。下面先用示意布局 + 交互表说明，后续补充实拍图时替换本节即可。
+> 下面三张图**不是照片，也不是设计稿**：它们是 `lib/ui` 里那套真实界面代码（SquareLine 生成的 C + 自带的图片数组与 44,812 字形中文字库）在 PC 上用 LVGL 8.3.11 渲染出来的，渲染器见 [`tools/render_ui/`](tools/render_ui/README.md)。改一行布局、重跑一次 `build.sh` 就能出新图，所以这里永远不会和代码脱节。
 
-主界面（240×320）分区如下：
+| 播放中 | 已暂停 | 音量面板 |
+| :---: | :---: | :---: |
+| ![播放中](docs/ui/playing.png) | ![已暂停](docs/ui/paused.png) | ![音量面板](docs/ui/volume.png) |
+| 黑胶缓慢旋转，专辑封面居中；点唱片进入歌曲信息 | 中间键由「暂停」切成「播放」，顶栏文案同步 | 底部喇叭键呼出，5 秒无操作自动收起 |
+
+> 播放列表 / 文件浏览 / 歌曲信息 / 各类弹窗**没有图**：它们由 `src/` 在运行时用 `lv_obj_create()` 动态搭建，还依赖 SD 卡内容，主机渲染器只编 `lib/ui`，截不到。
+
+<details>
+<summary>布局尺寸（240×320，ASCII 示意）</summary>
 
 ```text
 ┌────────────────────────────────┐
@@ -41,6 +49,8 @@
 │ 上一首 播放 下一首 模式 音量   │  BottomPanel
 └────────────────────────────────┘
 ```
+
+</details>
 
 | 界面 | 入口 | 说明 |
 | --- | --- | --- |
@@ -240,7 +250,9 @@ ESP32_MusicPlayer_V4/
 │   ├── font_coverage.py        # 字符覆盖检查
 │   ├── gen_gbk_table.py        # 生成 GbkTable.h
 │   ├── ttc_extract.py          # .ttc → .ttf
-│   └── test_lyric_encoding.py  # 歌词编码回归测试
+│   ├── test_lyric_encoding.py  # 歌词编码回归测试
+│   └── render_ui/              # 主机端 LVGL 渲染器：把 lib/ui 渲染成 README 里的界面图
+├── docs/ui/                    # README 用界面图（由 tools/render_ui 生成，勿手改）
 ├── .fontgen/                   # ★ 未入库：字符集与 lv_font_conv 中间产物
 ├── assets/                     # ★ 未入库：字体源文件与预览图
 └── .trae/documents/            # 96kHz FLAC 卡顿排障方案（含判读表）
@@ -304,6 +316,23 @@ python tools/ttc_extract.py assets/梦源黑体SC-W17.ttc -o assets/DreamHanSans
 
 > [!WARNING]
 > 别用编辑器打开 `lib/ui/src/ui_font_AlibabaPuHuiTi12.c`（55 万行）。生成脚本已处理 Windows 32767 字节命令行限制：连续区段走 `-r`、孤立码点走 `--symbols`。
+
+## 重建界面图
+
+README 里的界面图由 `tools/render_ui/` 在 PC 上渲染，**不烧录、不拍照**：
+
+```bash
+bash tools/render_ui/build.sh                # 编译 LVGL + lib/ui + harness（首次 1~2 分钟）
+
+cd build/render_ui
+./render.exe main main.bmp                   # 可选 main / paused / volume / menu
+cd ../..
+
+python tools/render_ui/bmp2png.py build/render_ui/main.bmp docs/ui/playing.png
+```
+
+只依赖 gcc + Pillow，不需要 SDL2 / ESP-IDF。渲染器的工作方式、只能截 `lib/ui` 的原因见
+[`tools/render_ui/README.md`](tools/render_ui/README.md)。
 
 ## 数据文件格式
 
