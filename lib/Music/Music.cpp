@@ -15,6 +15,7 @@
 #include "esp_heap_caps.h"
 #include "freertos/semphr.h"
 #include <vector>
+#include <algorithm>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <Preferences.h>
@@ -97,15 +98,6 @@
 #error "I2S 的三根线不能使用同一个 GPIO！"
 #endif
 
-// 播放列表缓存文件（二进制，便于整块顺序读写）
-#define PLAYLIST_FILE "/music_playlist.bin"
-#define PLAYLIST_MAGIC 0x314C504DUL // 'M''P''L''1'
-#define PLAYLIST_VERSION 1
-#define PLAYLIST_PATH_MAX 256 // 每条记录的固定长度（含结束符）
-#define PLAYLIST_MAX_COUNT 20000
-// 播放状态文件路径
-#define PLAYSTATE_FILE "/music_state.txt"
-
 /* 从 ID3 内嵌歌词导出的 .lrc 统一放这里（独立目录，不污染音乐文件夹）。
    播放时歌词查找顺序：
        1) 歌曲所在目录的同名 .lrc   （用户自己放的，优先级最高）
@@ -114,15 +106,6 @@
 #define LRC_DIR "/lrc"
 // ID3 内嵌歌词的最大保留长度（与 AudioFileSourceID3 的 10KB 上限对齐）
 #define LRC_TEXT_MAX 10240
-
-// 播放列表缓存头
-struct PlaylistHeader
-{
-  uint32_t magic;    // 魔数，用于校验文件有效性
-  uint32_t version;  // 版本号
-  uint32_t count;    // 歌曲数量
-  uint32_t reserved; // 预留
-};
 
 // 音量（范围 0~21；无 NVS 记录时用这个默认值）
 int volume = 15;
@@ -233,6 +216,11 @@ static uint32_t s_loadAudioMs = 0;         // 本次装载累计「已成功解�
 
 /* 当前正在播放的路径，以及「哑火自动重载」用到的中转变量。
    路径只在解码任务里读写，不需要加锁。 */
+static QueueHandle_t playedPaths = nullptr;
+static String recent[HISTORY_LIMIT];
+static void *queueDir = nullptr;
+static String queueParent;
+static std::vector<String> pendingFiles;
 static char s_currentPath[256] = {0};      // 最近一次成功装载的路径
 static char s_reloadPath[256] = {0};       // 待重载的路径
 static volatile bool s_needReload = false; // 是否需要在下一轮重新装载
@@ -436,6 +424,15 @@ void Music_SetDuration(long sec)
 }
 
 // 当前音频元数据
+static String selectedPath;
+
+const String &Music_SelectedPath()
+{
+  if (selectedPath.isEmpty() && music_i >= 0 && music_i < fileCount)
+    return musicFiles[music_i];
+  return selectedPath;
+}
+
 String currentTitle = "";  // 曲目名
 String currentArtist = ""; // 歌手名
 String currentAlbum = "";  // 专辑名
@@ -851,6 +848,8 @@ static void audioDoLoadFrom(const char *path, uint32_t startByte, uint32_t seekB
      必须放在 begin() 成功之后：只有真的装载起来了才值得重载。 */
   strncpy(s_currentPath, fullPath.c_str(), sizeof(s_currentPath) - 1);
   s_currentPath[sizeof(s_currentPath) - 1] = 0;
+  if (!isSeek && playedPaths)
+    xQueueOverwrite(playedPaths, s_currentPath);
   s_loadAudioMs = 0; // 从零开始累计这一首解出的音频时长
   Serial.printf("[AUDIO] 开始播放: %s\n", fullPath.c_str());
 }
@@ -868,19 +867,6 @@ static void audioDoLoad(const char *path)
 // 存储卡是否已就绪（SD.begin 成功）
 static bool s_sdReady = false;
 
-/* 初始化音乐系统 —— **只做存储与请求通道**，不加载也不扫描播放列表。
-
-   为什么把「加载/扫描播放列表」从这里挪走：
-   首次使用（卡里没有 music_playlist.bin）需要全卡扫描，而扫描是要给用户
-   看进度条的。进度界面依赖 LVGL，可 Music_Init() 是在 lv_init()/ui_init()
-   **之前**调用的 —— 那时候还没有任何显示能力，只能干等一大片黑屏。
-   所以现在拆成两步：
-       setup():  Music_Init();          // 起 SD、建请求通道
-                 ... lv_init / ui_init ...
-                 Music_LoadPlaylistCache()   // 有缓存就秒加载
-                 PlaylistTool_RunFirstScan() // 没缓存才带进度界面扫描
-   这样做的好处是：无论哪条路径，第一次使用和按 BOOT 重建走的是**同一套**
-   扫描代码和同一个进度界面，不会再出现两套逻辑各修一遍的情况。 */
 void Music_Init()
 {
   Serial.printf("PSRAM 总容量: %u KB, 空闲: %u KB\n",
@@ -892,6 +878,8 @@ void Music_Init()
   {
     s_loadQueue = xQueueCreate(1, sizeof(AudioCmdMsg));
   }
+  if (!playedPaths)
+    playedPaths = xQueueCreate(1, sizeof(s_currentPath));
 
   /* 恢复上次的音量。刻意放在 SD 初始化**之前**：
      音量记忆不依赖存储卡，卡没插好也应该照样生效。
@@ -913,35 +901,6 @@ void Music_Init()
 bool Music_IsStorageReady()
 {
   return s_sdReady;
-}
-
-/* 尝试直接载入 SD 上的播放列表缓存。
-   返回 true  = 缓存有效且已载入，不需要扫描；
-   返回 false = 卡没就绪 / 没有缓存 / 缓存无效 —— 调用方应当走一次全卡扫描
-                （用 Music_RescanBegin/Step/End，可以配进度界面）。 */
-bool Music_LoadPlaylistCache()
-{
-  if (!s_sdReady)
-  {
-    Serial.println("SD 卡未就绪，无法加载播放列表");
-    return false;
-  }
-
-  if (!playlistExists())
-  {
-    Serial.println("首次使用：卡里没有播放列表缓存，需要扫描存储卡");
-    return false;
-  }
-
-  Serial.println("发现播放列表，正在加载...");
-  if (!loadPlaylist())
-  {
-    Serial.println("播放列表缓存无效，需要重新扫描存储卡");
-    return false;
-  }
-
-  Serial.printf("成功加载 %d 首歌曲\n", fileCount);
-  return true;
 }
 
 /* 清空上一首的曲目信息（歌词/标题/时长等）。定义在本文件后面，
@@ -1030,6 +989,7 @@ void Music_HandleCardRemoved()
 
   /* 清空列表：fileCount 归 0、musicFiles 置 null。UI 那边的取歌/自动切歌
      都以 fileCount > 0 为前提，清成空之后就不会去碰已释放的指针。 */
+  Music_CancelQueueRead();
   freeMusicArray();
   music_i = 0;
   music_prev_i = -1;
@@ -1437,56 +1397,6 @@ static String entryFullPath(const String &dir, const String &name)
   return normalizePath(dir + "/" + name);
 }
 
-/* 阻塞式全卡递归扫描（目前没有调用者，保留作为「一次性、可阻塞」的参考实现）。
-   注意：所有 SD 访问都包在 SPI 总线锁里 —— TFT 刷屏和它共用同一条总线，
-   运行期（LVGL 已经在刷屏）不加锁会直接把 SPI 事务打乱。
-   想要带进度的非阻塞版本请用 Music_RescanBegin/Step/End。
-   内部改用 Music_OpenDir/ReadDir/CloseDir（它们自带总线锁，不能在外面再套一层，
-   因为 AudioBusLock 用的是不可重入的普通互斥量）。 */
-void scanAndAddMusicFiles(String dir)
-{
-  void *d = Music_OpenDir(dir.c_str());
-  if (d == nullptr)
-  {
-    return;
-  }
-
-  String name;
-  bool isDir = false;
-  while (Music_ReadDir(d, name, isDir))
-  {
-    if (isDir)
-    {
-      scanAndAddMusicFiles(entryFullPath(dir, name)); // 递归处理子目录
-    }
-    else if (isMusicFile(name))
-    {
-      addMusicFile(entryFullPath(dir, name));
-    }
-  }
-
-  Music_CloseDir(d);
-}
-
-// 重写 listMusicFiles 为完整实现
-void listMusicFiles(String dir)
-{
-  // 先释放之前的数组
-  freeMusicArray();
-  
-  // 初始分配 50 个位置
-  if (!allocateMusicArray(50))
-  {
-    Serial.println("无法分配初始音乐数组");
-    return;
-  }
-  
-  // 扫描并添加所有文件
-  scanAndAddMusicFiles(dir);
-  
-  Serial.printf("扫描完成，共发现 %d 首歌曲\n", fileCount);
-}
-
 /* 是否是「能被本机解码器播放」的音乐文件。
 
    ⚠ 这里的扩展名必须和 audioDoLoad() 的解码器分派严格一致：
@@ -1541,40 +1451,6 @@ String Music_BaseName(const String &path)
 {
   int slash = path.lastIndexOf('/');
   return (slash >= 0) ? path.substring(slash + 1) : path;
-}
-
-/* 在播放列表里按路径查下标。
-
-   ⚠ 这里**不能**对每个条目都调一次 normalizePath()：那会为 1000 首歌做
-     2000 次 String 分配（一次拷贝 + 一次 trim），而内部堆本来就只有几 KB，
-     点一下歌就可能因为这一下抖动把后面的 fopen 挤崩（见 lv_conf.h 里的说明）。
-   播放列表里的路径本来就是 entryFullPath()/normalizePath() 规范化后写进去、
-   再原样读回来的，所以直接逐条 strcmp 就是对的，全程只分配 want 这一个 String。
-   另外顺手兼容一下「库里存的是不带前导 '/' 的写法」。 */
-int Music_IndexOfPath(const char *path)
-{
-  if (path == nullptr || path[0] == 0)
-  {
-    return -1;
-  }
-  String want = normalizePath(String(path));
-  const char *wantC = want.c_str();
-  const char *wantNoLead = (wantC[0] == '/') ? (wantC + 1) : wantC;
-  const bool checkNoLead = (wantNoLead != wantC) && (wantNoLead[0] != 0);
-
-  for (int i = 0; i < fileCount; i++)
-  {
-    const char *have = musicFiles[i].c_str();
-    if (strcmp(have, wantC) == 0)
-    {
-      return i;
-    }
-    if (checkNoLead && strcmp(have, wantNoLead) == 0)
-    {
-      return i;
-    }
-  }
-  return -1;
 }
 
 /* ---------- 高效目录枚举 ----------
@@ -1706,12 +1582,8 @@ bool Music_GetCurrentTrackInfo(struct TrackInfo *info)
   }
   memset(info, 0, sizeof(*info));
 
-  if (fileCount <= 0 || music_i < 0 || music_i >= fileCount)
-  {
-    return false;
-  }
-
-  const String &full = musicFiles[music_i];
+  const String &full = Music_SelectedPath();
+  if (full.isEmpty()) return false;
 
   /* 标题/艺术家/专辑：先让 Music_info() 把标签回调攒下的 s_meta*
      落实到 currentTitle/currentArtist/currentAlbum，并做好文件名兜底。
@@ -2196,8 +2068,6 @@ void Music_Next()
   Serial.print("下一曲: ");
   Serial.println(musicFiles[music_i]);
 
-  // 保存播放状态
-  savePlayState();
 }
 
 // 上一曲
@@ -2211,8 +2081,6 @@ void Music_Prev()
   Serial.print("上一曲: ");
   Serial.println(musicFiles[music_i]);
 
-  // 保存播放状态
-  savePlayState();
 }
 
 // 第一曲
@@ -2275,9 +2143,9 @@ void Music_info()
   }
 
   // 2. 标题兜底：没有 ID3 标题时使用文件名（不含扩展名）
-  if (currentTitle.length() == 0 && fileCount > 0 && music_i >= 0 && music_i < fileCount)
+  if (currentTitle.length() == 0 && !Music_SelectedPath().isEmpty())
   {
-    String fileName = musicFiles[music_i];
+    String fileName = Music_SelectedPath();
     // 去掉路径，只保留文件名
     int lastSlash = fileName.lastIndexOf("/");
     if (lastSlash != -1)
@@ -2415,7 +2283,8 @@ void Music_PlayPath(const char *path)
   }
 
   // 只投递命令，实际的对象创建/销毁全部由解码任务完成（跨核安全）
-  audioSendCmd(ACMD_LOAD, path);
+  selectedPath = normalizePath(path);
+  audioSendCmd(ACMD_LOAD, selectedPath.c_str());
 }
 
 /*模式切换函数（可绑定到UI按钮）*/
@@ -2455,161 +2324,11 @@ uint8_t getVolume()
   return (uint8_t)volume;
 }
 
-// 检查播放列表是否存在
-bool playlistExists()
-{
-    return SD.exists(PLAYLIST_FILE);
-}
-
-// 保存播放列表到SD卡（二进制格式）
-bool savePlaylist()
-{
-    if (fileCount == 0)
-    {
-        Serial.println("没有歌曲可以保存到播放列表");
-        return false;
-    }
-
-    File playlistFile = SD.open(PLAYLIST_FILE, FILE_WRITE);
-    if (!playlistFile)
-    {
-        Serial.println("无法创建播放列表缓存文件");
-        return false;
-    }
-
-    // 写入文件头
-    PlaylistHeader hdr;
-    hdr.magic = PLAYLIST_MAGIC;
-    hdr.version = PLAYLIST_VERSION;
-    hdr.count = (uint32_t)fileCount;
-    hdr.reserved = 0;
-    if (playlistFile.write((const uint8_t *)&hdr, sizeof(hdr)) != sizeof(hdr))
-    {
-        Serial.println("写入播放列表头失败");
-        playlistFile.close();
-        return false;
-    }
-
-    // 每条记录定长写入，便于整块顺序读取
-    char record[PLAYLIST_PATH_MAX];
-    for (int i = 0; i < fileCount; i++)
-    {
-        memset(record, 0, sizeof(record));
-        strncpy(record, musicFiles[i].c_str(), PLAYLIST_PATH_MAX - 1);
-        if (playlistFile.write((const uint8_t *)record, sizeof(record)) != sizeof(record))
-        {
-            Serial.println("写入播放列表记录失败");
-            playlistFile.close();
-            return false;
-        }
-    }
-
-    playlistFile.close();
-    Serial.printf("播放列表缓存已保存，共 %d 首歌曲\n", fileCount);
-    return true;
-}
-
-// 从SD卡加载播放列表（二进制格式）
-bool loadPlaylist()
-{
-    File playlistFile = SD.open(PLAYLIST_FILE, FILE_READ);
-    if (!playlistFile)
-    {
-        Serial.println("无法打开播放列表缓存文件");
-        return false;
-    }
-
-    // 读取并校验文件头
-    PlaylistHeader hdr;
-    if (playlistFile.read((uint8_t *)&hdr, sizeof(hdr)) != sizeof(hdr) ||
-        hdr.magic != PLAYLIST_MAGIC ||
-        hdr.version != PLAYLIST_VERSION ||
-        hdr.count == 0 || hdr.count > PLAYLIST_MAX_COUNT)
-    {
-        Serial.println("播放列表缓存无效，将重新扫描SD卡");
-        playlistFile.close();
-        return false;
-    }
-
-    // 分配刚好足够的内存
-    if (!allocateMusicArray((int)hdr.count))
-    {
-        Serial.println("无法分配播放列表内存");
-        playlistFile.close();
-        return false;
-    }
-
-    // 分块读取（缓冲区优先放在 PSRAM，减少内部 RAM 占用与碎片）
-    size_t chunkRecords = 128;
-    if (chunkRecords > hdr.count)
-    {
-        chunkRecords = hdr.count;
-    }
-    size_t chunkBytes = chunkRecords * PLAYLIST_PATH_MAX;
-    char *buf = (char *)psramAlloc(chunkBytes);
-    if (buf == nullptr)
-    {
-        Serial.println("播放列表缓冲区分配失败");
-        playlistFile.close();
-        return false;
-    }
-
-    uint32_t loaded = 0;
-    while (loaded < hdr.count)
-    {
-        size_t remain = (size_t)(hdr.count - loaded);
-        size_t want = (remain < chunkRecords) ? remain : chunkRecords;
-        size_t got = playlistFile.read((uint8_t *)buf, want * PLAYLIST_PATH_MAX);
-        size_t n = got / PLAYLIST_PATH_MAX;
-        if (n == 0)
-        {
-            break;
-        }
-        for (size_t i = 0; i < n; i++)
-        {
-            char *record = buf + i * PLAYLIST_PATH_MAX;
-            record[PLAYLIST_PATH_MAX - 1] = 0; // 强制结束符，避免越界
-            if (record[0] != 0)
-            {
-                musicFiles[fileCount++] = String(record);
-            }
-        }
-        loaded += n;
-    }
-    heap_caps_free(buf);
-    playlistFile.close();
-
-    if (fileCount != (int)hdr.count)
-    {
-        Serial.printf("警告：期望加载 %u 首，实际加载 %d 首\n", hdr.count, fileCount);
-    }
-
-    return fileCount > 0;
-}
-
-// 刷新播放列表（重新扫描SD卡）
-void refreshPlaylist()
-{
-    fileCount = 0;
-    listMusicFiles(folder);
-    if (fileCount > 0)
-    {
-        savePlaylist();
-        Serial.printf("播放列表已刷新，共 %d 首歌曲\n", fileCount);
-    }
-    else
-    {
-        Serial.println("刷新失败：未找到任何歌曲");
-    }
-}
-
 // ============== 动态数组管理函数 ==============
 
 // 分配音乐数组
 bool allocateMusicArray(int size)
 {
-    // 先释放之前的内存
-    freeMusicArray();
     
     if (size <= 0)
     {
@@ -2617,13 +2336,15 @@ bool allocateMusicArray(int size)
         return false;
     }
     
-    musicFiles = new (std::nothrow) String[size];
-    if (musicFiles == nullptr)
+    String *next = new (std::nothrow) String[size];
+    if (!next)
     {
         Serial.println("内存分配失败");
         return false;
     }
     
+    freeMusicArray();
+    musicFiles = next;
     maxAllocatedFiles = size;
     fileCount = 0;
     Serial.printf("已分配内存，可存储 %d 首歌曲\n", size);
@@ -2642,397 +2363,124 @@ void freeMusicArray()
     fileCount = 0;
 }
 
-// 添加音乐文件到数组
+// 两种入口都已知道队列长度，按需一次分配即可。
 bool addMusicFile(String filePath)
 {
-    if (musicFiles == nullptr)
-    {
-        // 如果还没有分配数组，先分配一个初始大小
-        if (!allocateMusicArray(50))
-        {
-            return false;
-        }
-    }
-    
-    // 检查是否需要扩容
-    if (fileCount >= maxAllocatedFiles)
-    {
-        // 扩容：每次增加 50 个位置
-        int newSize = maxAllocatedFiles + 50;
-        String* newArray = new (std::nothrow) String[newSize];
-        if (newArray == nullptr)
-        {
-            Serial.println("扩容失败：内存不足");
-            return false;
-        }
-        
-        // 复制旧数据到新数组
-        for (int i = 0; i < fileCount; i++)
-        {
-            newArray[i] = musicFiles[i];
-        }
-        
-        // 释放旧数组
-        delete[] musicFiles;
-        musicFiles = newArray;
-        maxAllocatedFiles = newSize;
-        Serial.printf("数组已扩容到 %d 首\n", newSize);
-    }
-    
-    // 添加新文件
-    musicFiles[fileCount] = filePath;
-    fileCount++;
-    return true;
+  if (fileCount >= maxAllocatedFiles || filePath.isEmpty()) return false;
+  musicFiles[fileCount++] = std::move(filePath);
+  return true;
 }
 
-// 保存播放状态到SD卡
-bool savePlayState()
+// 仅 UI 线程更新 NVS。解码器成功打开歌曲后才通过队列通知。
+const String &Music_HistoryAt(int index)
 {
-    AudioBusLock();
-    File stateFile = SD.open(PLAYSTATE_FILE, FILE_WRITE);
-    if (!stateFile)
-    {
-        AudioBusUnlock();
-        Serial.println("无法打开播放状态文件进行写入");
-        return false;
-    }
-    
-    // 写入当前播放索引
-    stateFile.println(music_i);
-    
-    stateFile.close();
-    AudioBusUnlock();
-    Serial.printf("播放状态已保存：当前曲目索引 = %d\n", music_i);
-    return true;
+  return recent[index];
 }
 
-// 从SD卡加载播放状态
-bool loadPlayState()
+void Music_CancelQueueRead()
 {
-    AudioBusLock();
-    bool stateExist = SD.exists(PLAYSTATE_FILE);
-    if (!stateExist)
-    {
-        AudioBusUnlock();
-        Serial.println("播放状态文件不存在");
-        return false;
-    }
-    
-    File stateFile = SD.open(PLAYSTATE_FILE, FILE_READ);
-    if (!stateFile)
-    {
-        AudioBusUnlock();
-        Serial.println("无法打开播放状态文件进行读取");
-        return false;
-    }
-    
-    // 读取当前播放索引
-    String line = stateFile.readStringUntil('\n');
-    line.trim();
-    stateFile.close();
-    AudioBusUnlock();
-    
-    int savedIndex = line.toInt();
-    
-    // 验证索引合法性
-    if (savedIndex >= 0 && savedIndex < fileCount)
-    {
-        music_i = savedIndex;
-        Serial.printf("播放状态已加载：当前曲目索引 = %d\n", music_i);
-        return true;
-    }
-    else
-    {
-        Serial.printf("播放状态索引无效：%d（总曲目数：%d）\n", savedIndex, fileCount);
-        return false;
-    }
+  if (queueDir) Music_CloseDir(queueDir);
+  queueDir = nullptr;
+  std::vector<String>().swap(pendingFiles);
 }
 
-// 恢复播放状态（UI初始化后调用）
+void Music_PollHistory()
+{
+  char path[256];
+  if (playedPaths && xQueueReceive(playedPaths, path, 0) == pdTRUE && recent[0] != path)
+  {
+    int pos = 0;
+    while (pos < HISTORY_LIMIT - 1 && recent[pos] != path && recent[pos].length()) ++pos;
+    for (int i = pos; i > 0; --i) recent[i] = std::move(recent[i - 1]);
+    recent[0] = path;
+    // FAT 文件名不含换行。单个 blob 原子更新，避免逐条提交。
+    String data;
+    for (const String &item : recent)
+    {
+      if (item.isEmpty()) break;
+      data += item;
+      data += '\n';
+    }
+    if (!volPrefsEnsure() || s_volPrefs.putBytes("recent", data.c_str(), data.length()) != data.length())
+      Serial.println("[NVS] 保存播放历史失败");
+  }
+
+  // 从历史恢复时先播放，再按帧补齐同目录队列。
+  if (!queueDir) return;
+  uint32_t start = millis();
+  do
+  {
+    String name;
+    bool dir;
+    if (!Music_ReadDir(queueDir, name, dir) || pendingFiles.size() >= 1500)
+    {
+      std::sort(pendingFiles.begin(), pendingFiles.end());
+      auto it = std::find(pendingFiles.begin(), pendingFiles.end(), selectedPath);
+      if (it != pendingFiles.end())
+      {
+        int index = it - pendingFiles.begin();
+        if (allocateMusicArray(pendingFiles.size()))
+        {
+          for (String &p : pendingFiles) musicFiles[fileCount++] = std::move(p);
+          if (music_prev_i == music_i) music_prev_i = index;
+          music_i = index;
+        }
+      }
+      Music_CancelQueueRead();
+      return;
+    }
+    if (!dir && isMusicFile(name)) pendingFiles.push_back(entryFullPath(queueParent, name));
+  } while (millis() - start < 5);
+}
+
+bool Music_PlayRecent(const String &path)
+{
+  if (!s_sdReady || path.isEmpty() || !Music_GetFileSize(path.c_str())) return false;
+  Music_CancelQueueRead();
+  if (!allocateMusicArray(1)) return false;
+  addMusicFile(path);
+  music_i = 0;
+  music_prev_i = -1;
+  Music_WantPaused(false);
+  pause_status = 0;
+  Music_PlayPath(path.c_str());
+  queueParent = Music_ParentDir(path);
+  queueDir = Music_OpenDir(queueParent.c_str());
+  return true;
+}
+
 void Music_RestorePlayState()
 {
-    // 尝试加载播放状态
-    if (loadPlayState())
+  static bool loaded = false;
+  if (!loaded && volPrefsEnsure())
+  {
+    loaded = true;
+    size_t n = s_volPrefs.getBytesLength("recent");
+    if (n && n <= HISTORY_LIMIT * 256)
     {
-        Serial.printf("恢复上次播放位置：第 %d 首\n", music_i + 1);
-    }
-    else
-    {
-        Serial.println("没有找到播放状态记录，从第一首开始");
-        music_i = 0;  // 默认从第一首开始
-    }
-
-    // 播放歌曲
-    if (fileCount > 0 && music_i >= 0 && music_i < fileCount)
-    {
-        /* 【关键】这里不再「先播再暂停」。
-
-           原来的写法是 Music_PlayPath() 之后紧跟 pause_status = 1 + Music_Pause()，
-           本意是「装载好但不自动播放」。但它和解码任务存在竞态：
-           暂停请求有可能在 audioDoLoad() 还没跑完时就被处理掉，
-           此时 s_decRunning 仍为 false，「暂停」会被静默丢弃。
-           结果是最糟糕的一种状态：
-               · 解码器实际上在播放
-               · 而 pause_status = 1（UI 认为已暂停）
-           之后所有操作都会对不上号：
-               · 上一首/下一首：if (pause_status) 成立，只改标签并再发一次暂停，
-                 **根本不会切歌**
-               · 播放键：pause_status 清 0 后发出「播放」，但解码器本来就没在暂停，
-                 于是什么都不发生 —— 表现为「点了没反应」
-
-           现在的机制已经从根上解决了这个竞态：
-           暂停/播放只是把「用户期望的状态」写进 volatile 变量 s_wantPaused，
-           由 Music_Loop() 每一轮无条件落实 —— 装载期间写进去的意图会在
-           装载完成后立刻生效，不存在被丢弃的窗口。
-           所以这里可以放心地只装载、不暂停（保持「恢复上次播放位置」的原意：
-           开机即播），pause_status 与解码器状态因此始终一致。 */
-        Music_PlayPath(musicFiles[music_i].c_str());
-
-        // 等待曲目信息（标题/时长）到达。
-        // 上限 1.5 秒：这段是在 setup() 里同步等的，等太久就等于开机卡住；
-        // 而且这只是「让界面先把时长填上」，等不到也不影响正常播放。
-        uint32_t waitStart = millis();
-        while (Music_GetDuration() == 0 && millis() - waitStart < 1500)
-        {
-            Music_info();
-            delay(5);
-        }
-        Music_info();
-        Serial.printf("[AUDIO] 时长获取%s: %ld 秒\n",
-                      (Music_GetDuration() != 0) ? "成功" : "失败", Music_GetDuration());
-
-        // 解析歌词
-        parseLrcFile(musicFiles[music_i]);
-
-        // 开机即播：显式把「期望的暂停状态」清成 false，
-        // 不依赖任何别处的隐含假设（audioDoLoad 已不再清这个意图）。
-        Music_WantPaused(false);
-        pause_status = 0;
-
-        Serial.printf("已加载：%s\n", musicFiles[music_i].c_str());
-    }
-}
-
-/* ==================================================================
-   播放列表重建：全卡递归扫描 + ID3 歌词导出（增量、带进度）
-
-   只有**一个阶段**：递归走目录、把音乐文件登记进列表。
-   这里刻意不做任何 ID3 解析 —— 歌词（以及 /lrc/*.lrc 的生成）全部推迟到
-   真正播放某首歌的时候才做（见 parseLrcFile / exportLyricsToLrcFile）。
-   这样重建只是一次纯 SD 目录枚举，几百首也就一两秒，
-   而不是「为了几十首你可能永远不播的歌，把每首几百 KB 的标签都读一遍」。
-
-   进度 = 已访问目录数 / (已访问 + 待访问)，受 budgetMs 约束，
-   主循环可以在两次 Step 之间刷新进度条。
-   ================================================================== */
-
-#define SCAN_MAX_DIRS 512 // 待扫描目录队列上限，防止异常卡结构吃光内存
-
-enum ScanPhase : uint8_t
-{
-  SCAN_IDLE = 0,
-  SCAN_WALK, // 递归枚举目录
-  SCAN_DONE
-};
-
-static ScanPhase s_scanPhase = SCAN_IDLE;
-static bool s_scanSaveOk = false;
-static bool s_scanTruncated = false;
-static std::vector<String> *s_scanPending = nullptr;
-/* 目录句柄用 opendir 的 DIR*（Music_OpenDir 返回的 void*），不再用 File：
-   File::openNextFile() 每取一个条目都会按完整路径 stat() 一次，而 FATFS 的
-   按路径查找得从目录头扫起 —— 277 首的目录就是 3.8 万次目录项扫描，
-   扫描进度条看着像卡死。readdir 自带 d_type，一次顺序扫描全拿到。
-   注意：Music_OpenDir/ReadDir/CloseDir 内部已经加了 SPI 总线锁，
-   而 AudioBusLock 是普通互斥量（不可重入），这里绝不能再套一层锁。 */
-static void *s_scanDirHandle = nullptr;
-static bool s_scanDirOpen = false;
-static String s_scanCurDir;
-static int s_scanDirsDone = 0;
-static int s_scanFound = 0;
-static int s_scanPct = 0;
-static String s_scanCurrent;
-
-/* 进度只增不减：往队列里压新目录时分母会变大，
-   如果不做单调保护，进度条会来回倒退，看起来像卡住了。 */
-static void scanUpdatePct(int pct)
-{
-  if (pct < 0)
-  {
-    pct = 0;
-  }
-  if (pct > 99)
-  {
-    pct = 99;
-  }
-  if (pct > s_scanPct)
-  {
-    s_scanPct = pct;
-  }
-}
-
-void Music_RescanBegin()
-{
-  // 0) 防御：万一上一次扫描是被异常路径打断的，这里先把目录句柄收干净
-  if (s_scanDirOpen)
-  {
-    Music_CloseDir(s_scanDirHandle);
-    s_scanDirHandle = nullptr;
-    s_scanDirOpen = false;
-  }
-
-  /* 1) 先停掉播放，并等解码任务真正把音频对象释放掉。
-        解码任务也在读同一张 SD 卡，不停掉的话两边会互相抢 SPI 总线，
-        扫描会变得极慢，声音也会卡成一片。
-
-        【为什么只等 600ms 就往下走】
-        这个函数是在 UI 线程（core1）里被调用的，等太久就等于把界面卡住 ——
-        而「UI 不能被后台阻塞」是硬要求。解码循环现在已经做了有界化，
-        正常情况下 100ms 内就会响应 STOP；万一没等到也照样继续，
-        扫描器自己对每次 SD 访问都加了 SPI 总线锁，最坏只是慢一点，不会出错。 */
-  if (s_loadQueue != nullptr)
-  {
-    audioSendCmd(ACMD_STOP, nullptr);
-  }
-  uint32_t t0 = millis();
-  while (s_decRunning && (millis() - t0) < 600)
-  {
-    delay(5);
-  }
-  if (s_decRunning)
-  {
-    Serial.println("[SCAN] 解码任务未及时释放，仍继续扫描（不阻塞界面）");
-  }
-  Music_WantPaused(false);
-  s_decEnded = false;
-
-  // 2) 清空当前列表，重新分配
-  freeMusicArray();
-  allocateMusicArray(50);
-
-  // 3) 扫描状态复位，从根目录开始
-  if (s_scanPending == nullptr)
-  {
-    s_scanPending = new (std::nothrow) std::vector<String>();
-  }
-  if (s_scanPending == nullptr)
-  {
-    Serial.println("[SCAN] 无法分配扫描队列，重建取消");
-    s_scanPhase = SCAN_DONE;
-    return;
-  }
-  s_scanPending->clear();
-  s_scanPending->push_back((folder.length() > 0) ? folder : String("/"));
-
-  s_scanDirOpen = false;
-  s_scanCurDir = "";
-  s_scanDirsDone = 0;
-  s_scanFound = 0;
-  s_scanPct = 0;
-  s_scanTruncated = false;
-  s_scanSaveOk = false;
-  s_scanCurrent = (folder.length() > 0) ? folder : String("/");
-  s_scanPhase = SCAN_WALK;
-
-  Serial.println("[SCAN] 开始重建播放列表（只做目录枚举，歌词留到播放时再生成）...");
-}
-
-bool Music_RescanStep(uint32_t budgetMs)
-{
-  if (s_scanPhase == SCAN_IDLE || s_scanPhase == SCAN_DONE)
-  {
-    return true;
-  }
-  if (s_scanPending == nullptr)
-  {
-    s_scanPhase = SCAN_DONE;
-    return true;
-  }
-
-  uint32_t start = millis();
-
-  while ((millis() - start) < budgetMs)
-  {
-    if (s_scanPhase == SCAN_WALK)
-    {
-      if (!s_scanDirOpen)
+      std::vector<char> data(n);
+      if (s_volPrefs.getBytes("recent", data.data(), n) == n)
       {
-        if (s_scanPending->empty())
+        size_t start = 0;
+        int count = 0;
+        for (size_t i = 0; i < n && count < HISTORY_LIMIT; ++i)
         {
-          Serial.printf("[SCAN] 目录枚举完成：%d 个目录，%d 首歌曲\n",
-                        s_scanDirsDone, s_scanFound);
-          s_scanPhase = SCAN_DONE;
-          return true;
-        }
-
-        s_scanCurDir = s_scanPending->back();
-        s_scanPending->pop_back();
-
-        s_scanDirHandle = Music_OpenDir(s_scanCurDir.c_str());
-
-        s_scanDirsDone++;
-        if (s_scanDirHandle == nullptr)
-        {
-          scanUpdatePct((int)((int64_t)s_scanDirsDone * 100 /
-                              (s_scanDirsDone + (int)s_scanPending->size() + 1)));
-          continue;
-        }
-        s_scanDirOpen = true;
-        s_scanCurrent = s_scanCurDir;
-        scanUpdatePct((int)((int64_t)s_scanDirsDone * 100 /
-                            (s_scanDirsDone + (int)s_scanPending->size())));
-        continue;
-      }
-
-      // 取一个目录项（readdir 只做一次顺序扫描，不按路径 stat）
-      String name;
-      bool isDir = false;
-      bool valid = Music_ReadDir(s_scanDirHandle, name, isDir);
-
-      if (!valid)
-      {
-        Music_CloseDir(s_scanDirHandle);
-        s_scanDirHandle = nullptr;
-        s_scanDirOpen = false;
-        continue;
-      }
-
-      String full = entryFullPath(s_scanCurDir, name);
-
-      if (isDir)
-      {
-        if ((int)s_scanPending->size() < SCAN_MAX_DIRS)
-        {
-          s_scanPending->push_back(full);
-        }
-        else
-        {
-          s_scanTruncated = true;
+          if (data[i] != '\n') continue;
+          data[i] = 0;
+          if (data[start] == '/' && i - start < 256) recent[count++] = data.data() + start;
+          start = i + 1;
         }
       }
-      else if (isMusicFile(name))
-      {
-        s_scanCurrent = full;
-        if (addMusicFile(full))
-        {
-          s_scanFound++;
-        }
-      }
-      continue;
     }
-
-    break;
   }
-
-  return (s_scanPhase == SCAN_DONE);
+  if (!s_sdReady) return;
+  for (const String &path : recent)
+    if (Music_PlayRecent(path)) break;
 }
 
-/* 重建/放弃重建之后，原来那首「当前曲目」在列表里已经不存在了。
-   必须把上一首的元数据清干净，否则界面会继续显示旧歌名、旧时长，
-   而实际什么都没在播 —— 也就是经典的「UI 和实际状态对不上」。
-   清掉之后，Music_info() 会用新列表里第一首的文件名兜底。 */
 static void resetCurrentMediaInfo()
 {
+  selectedPath = "";
   currentTitle = "";
   currentArtist = "";
   currentAlbum = "";
@@ -3047,81 +2495,3 @@ static void resetCurrentMediaInfo()
   lrc_flag = 0;
   lyricCount = 0;
 }
-
-bool Music_RescanEnd()
-{
-  AudioFileSourceID3::clearLyrics();
-  AudioFileSourceID3::releasePicture();
-  if (s_scanPending != nullptr)
-  {
-    s_scanPending->clear();
-  }
-  if (s_scanDirOpen)
-  {
-    Music_CloseDir(s_scanDirHandle);
-    s_scanDirHandle = nullptr;
-    s_scanDirOpen = false;
-  }
-
-  s_scanSaveOk = false;
-  if (fileCount > 0)
-  {
-    s_scanSaveOk = savePlaylist();
-  }
-
-  music_i = 0;
-  // 让 UI 认为「换歌了」，下一次刷新会重新拉取曲目信息与歌词
-  music_prev_i = -1;
-  resetCurrentMediaInfo();
-  s_scanPhase = SCAN_DONE;
-  s_scanPct = 100;
-  s_scanCurrent = "";
-
-  Serial.printf("[SCAN] 重建完成：%d 首歌曲，列表保存%s\n",
-                fileCount, s_scanSaveOk ? "成功" : "失败");
-  /* 扫描跑在 core1 的主循环任务里，顺手报一下它的栈余量，
-     方便判断要不要继续加大 ARDUINO_LOOP_STACK_SIZE。 */
-  Serial.printf("[SCAN] 主循环任务剩余栈=%u 字节, 空闲堆=%u 字节\n",
-                (unsigned)uxTaskGetStackHighWaterMark(NULL),
-                (unsigned)ESP.getFreeHeap());
-  if (s_scanTruncated)
-  {
-    Serial.printf("[SCAN] 警告：子目录数超过上限 %d，部分目录被跳过\n", SCAN_MAX_DIRS);
-  }
-  return s_scanSaveOk;
-}
-
-void Music_RescanAbort()
-{
-  if (s_scanDirOpen)
-  {
-    Music_CloseDir(s_scanDirHandle);
-    s_scanDirHandle = nullptr;
-    s_scanDirOpen = false;
-  }
-  if (s_scanPending != nullptr)
-  {
-    s_scanPending->clear();
-  }
-  AudioFileSourceID3::clearLyrics();
-  AudioFileSourceID3::releasePicture();
-  s_scanPhase = SCAN_DONE;
-  s_scanPct = 0;
-  s_scanCurrent = "";
-
-  // 扫描期间从没写过 SD 上的列表文件，所以原来的 music_playlist.bin 还是完好的
-  freeMusicArray();
-  if (!loadPlaylist())
-  {
-    listMusicFiles(folder);
-  }
-  music_i = 0;
-  music_prev_i = -1;
-  resetCurrentMediaInfo();
-  Serial.printf("[SCAN] 已放弃重建，恢复原有播放列表（%d 首）\n", fileCount);
-}
-
-int Music_RescanPercent() { return s_scanPct; }
-const char *Music_RescanCurrentPath() { return s_scanCurrent.c_str(); }
-int Music_RescanFoundCount() { return s_scanFound; }
-bool Music_RescanSaveOk() { return s_scanSaveOk; }

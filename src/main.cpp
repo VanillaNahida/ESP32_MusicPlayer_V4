@@ -6,7 +6,6 @@
 #include "AudioBusLock.h"
 #include "Touch.h"
 #include "TouchCal.h"
-#include "PlaylistTool.h"
 #include "PerfOverlay.h"
 #include "SdHotplug.h"
 #include "FontManager.h"
@@ -218,35 +217,11 @@ void setup()
   // 启动专辑封面后台解码任务（低优先级，解码完成后由 AlbumArt_Poll 换上?
   AlbumArt_Init();
 
-  // BOOT 键：按一下询问是否重建播放列表（带扫描进度显示）
-  PlaylistTool_Init();
-
   /* SD 卡热插拔检测 + 浮窗提醒。
      必须在 UI（lv_layer_top）就绪之后初始化：它可能要立刻弹「SD卡未插入」的浮窗，
      也要能随运行中拔卡/插卡给出「已拔出/已插入」提醒。 */
   SdHotplug_Init();
 
-  /* ==================================================================
-     播放列表：先试缓存，没有再带进度界面扫描
-
-     为什么扫描放在这里、而不是 Music_Init() 里：
-     首次使用（卡里没有 music_playlist.bin）要全卡扫描，而扫描必须让用户
-     看到进度条。进度界面依赖 LVGL，可 Music_Init() 是在 lv_init()/ui_init()
-     **之前**调用的 —— 那时候还没有任何显示能力，只能干等一大片黑屏。
-     挪到这里之后，「首次使用扫描」和「按 BOOT 重建」共用同一套扫描代码
-     和同一个进度界面（PlaylistTool_RunFirstScan 内部就是那套）。
-     ================================================================== */
-  if (!Music_IsStorageReady())
-  {
-    Serial.println("[SETUP] SD 卡不可用，跳过播放列表加载与扫描");
-  }
-  else if (!Music_LoadPlaylistCache())
-  {
-    // 没有缓存 / 缓存无效 → 首次使用，带进度界面扫描整张卡
-    PlaylistTool_RunFirstScan();
-  }
-
-  // 恢复上次播放状态（UI初始化后?
   Music_RestorePlayState();
 
   Serial.println("Setup done");
@@ -312,18 +287,11 @@ void loop()
 
   lv_timer_handler(); /* let the GUI do its work */
   PerfOverlay_Loop(); // 性能浮窗（-DENABLE_PERF_OVERLAY=1 时才真正干活）
-  PlaylistTool_Poll(); // BOOT 键 + 重建进度（内部按小片推进扫描，不阻塞）
+  Music_PollHistory();
   SdHotplug_Poll();    // SD 卡热插拔：拔卡/插卡自动识别 + 浮窗提醒
   TouchCal_Poll();     // 触摸校准采样状态机（未校准时立即返回）
 
-  /* 重建期间跳过主界面刷新：
-     此刻 musicFiles 数组正在被重新分配、fileCount 会在 0 和实际值之间跳，
-     UI_update() 里的「换歌检测」和歌词解析都不该在这时候跑。
-     进度弹窗自己挂在 top layer 上，不受影响。 */
-  if (!PlaylistTool_IsBusy())
-  {
-    UI_update(); // 更新UI
-  }
+  UI_update();
   UI_CheckAudioTaskAlive(); // 解码任务卡死检测（见下）
   /* 音频链路性能埋点打印（-DENABLE_AUDIO_PROFILE=1 时才真正干活）。
      刻意放在主循环里、而不是音频任务里：Serial.printf 一行约 13ms，
@@ -507,7 +475,7 @@ static void UI_HandleTrackChange(void)
     }
     music_prev_i = music_i;
 
-    if (fileCount <= 0 || music_i < 0 || music_i >= fileCount)
+    if (Music_SelectedPath().isEmpty())
     {
         return;
     }
@@ -536,13 +504,13 @@ static void UI_HandleTrackChange(void)
 
     /* 3) 歌词：此刻能查到的只有「同名 .lrc」和 /lrc/ 下已生成的文件；
         曲目内嵌歌词要等解码任务解析完，由 UI_update() 里的补查兜底。 */
-    parseLrcFile(musicFiles[music_i]);
+    parseLrcFile(Music_SelectedPath());
     lv_label_set_text(ui_MusicLrcLabel, lrc_flag ? "" : "暂无歌词");
     ui_lrcPlaceholderShown = !lrc_flag;
 
     /* 4) 顶栏立刻给出反馈，让用户知道「点到了」 */
     lv_label_set_text(ui_Label2, "正在加载?..");
-    Serial.printf("[UI] 切到第 %d 首: %s\n", music_i + 1, musicFiles[music_i].c_str());
+    Serial.printf("[UI] 切到第 %d 首: %s\n", music_i + 1, Music_SelectedPath().c_str());
 
     /* 5) 换歌了：作废上一首的封面缓存。
         必须在这里做，而不是在 Music.cpp 的 audioDoLoad() 里 ——
@@ -643,12 +611,11 @@ void UI_update()
        （parseLrcFile 命中内嵌歌词后会顺手落盘），完全符合
        「歌词只在要播放歌曲的时候才读取生成」的设计。
        注意判据里带了曲目归属，不会把上一首残留的歌词误当成这一首的。 */
-    if (!lrc_flag && !ui_lrcEmbeddedChecked && fileCount > 0 &&
-        music_i >= 0 && music_i < fileCount &&
-        Music_EmbeddedLyricsReady(musicFiles[music_i].c_str()))
+    if (!lrc_flag && !ui_lrcEmbeddedChecked && !Music_SelectedPath().isEmpty() &&
+        Music_EmbeddedLyricsReady(Music_SelectedPath().c_str()))
     {
       ui_lrcEmbeddedChecked = true;
-      parseLrcFile(musicFiles[music_i]);
+      parseLrcFile(Music_SelectedPath());
       if (lrc_flag)
       {
         ui_lrcPlaceholderShown = false;
@@ -742,12 +709,12 @@ void UI_update()
         break;
 
       case SINGLE_LOOP:
-        Music_PlayPath(musicFiles[music_i].c_str()); // 重新播放当前曲目
+        Music_PlayPath(Music_SelectedPath().c_str()); // 重新播放当前曲目
         Serial.println("单曲循环播放");
         break;
 
       case RANDOM_PLAY:
-        music_i = random(0, fileCount - 1); // 生成随机索引
+        music_i = random(0, fileCount); // 生成随机索引
         Music_PlayPath(musicFiles[music_i].c_str());
         Serial.println("随机播放");
         break;

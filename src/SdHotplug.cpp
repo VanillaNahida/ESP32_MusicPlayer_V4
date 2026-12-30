@@ -3,7 +3,6 @@
 // 状态机：
 //   SDH_READY   —— 卡在槽里且可读。定期探测，连续失败 N 次 → 判定拔出。
 //   SDH_ABSENT  —— 没有卡 / 卡不可用。定期尝试重连（SD.end()+begin()）。
-//   SDH_SCANNING —— 重连成功但没有播放列表缓存，正在分片重建列表。
 //
 // 探测策略（详见 Music.cpp 的 Music_ProbeStorage 注释）：
 //   用「打开根目录」这种真实 FATFS 读来判断卡在不在——SD.cardType() 只返回
@@ -14,7 +13,6 @@
 //   先 end() 释放掉旧挂载，begin() 才会真正去初始化新插入的卡。
 //
 // 浮窗挂 lv_layer_top()，切屏（主界面 ↔ 播放列表页）不会把它连带删掉；
-// 和 PlaylistTool 的弹窗各自独立，互不影响。
 
 #include "SdHotplug.h"
 
@@ -23,7 +21,6 @@
 
 #include "ui.h"        // ui_font_AlibabaPuHuiTi_12 / UI_NotifyScreenRebuilt
 #include "Music.h"
-#include "PlaylistTool.h"
 
 /* ---------- 可调参数 ---------- */
 
@@ -39,8 +36,6 @@
 // 空槽重连会真的走一遍 SD 初始化序列（要持 SPI 总线锁），所以放慢些。
 #define REINIT_INTERVAL_MS 2000
 
-// 单次分片扫描的时间预算（重连后重建播放列表用），与 PlaylistTool 一致。
-#define SCAN_STEP_BUDGET_MS 25
 
 // 浮窗显示时长
 #define TOAST_SHOW_MS 2500
@@ -51,7 +46,6 @@ enum SdHotplugState : uint8_t
 {
     SDH_READY = 0,   // 卡可读
     SDH_ABSENT = 1,  // 没有可用卡
-    SDH_SCANNING = 2 // 重连成功、正在重建播放列表
 };
 
 static SdHotplugState s_state = SDH_READY;
@@ -124,38 +118,6 @@ static void toastAutoDismiss(uint32_t now)
     }
 }
 
-/* ---------- 重连后的列表装载 ---------- */
-
-// 有缓存：直接载入，返回 true。
-// 无缓存：进入 SDH_SCANNING，返回 false（之后由 Poll 分片扫描）。
-static bool tryLoadPlaylistOrScan(void)
-{
-    if (Music_LoadPlaylistCache())
-    {
-        return true;
-    }
-
-    Serial.println("[SD] 重连成功但没有播放列表缓存，开始重建");
-    Music_RescanBegin(); // 内部会停播放、清空列表、准备扫描队列
-    s_state = SDH_SCANNING;
-    return false;
-}
-
-// 列表就绪后：把当前曲目指向第一首，并让主界面整体刷新。
-static void playlistReady(void)
-{
-    music_i = 0;
-    music_prev_i = -1;
-    UI_NotifyScreenRebuilt();
-
-    // 有歌就自动从第一首开始播，给用户明确的插卡成功反馈。
-    if (fileCount > 0)
-    {
-        Music_PlayPath(musicFiles[0].c_str());
-    }
-    Serial.printf("[SD] 插卡完成：播放列表 %d 首\n", fileCount);
-}
-
 /* ---------- 对外接口 ---------- */
 
 void SdHotplug_Init(void)
@@ -186,25 +148,6 @@ void SdHotplug_Poll(void)
 
     uint32_t now = millis();
     toastAutoDismiss(now);
-
-    // 重建播放列表（BOOT 键触发的那个）正在进行时，别在这探测/清列表，
-    // 两边会抢 musicFiles 数组和 SD 卡。等它扫完再说。
-    if (PlaylistTool_IsBusy())
-    {
-        return;
-    }
-
-    /* ---- SDH_SCANNING：分片推进重连后的列表重建 ---- */
-    if (s_state == SDH_SCANNING)
-    {
-        if (Music_RescanStep(SCAN_STEP_BUDGET_MS))
-        {
-            Music_RescanEnd();
-            s_state = SDH_READY;
-            playlistReady();
-        }
-        return; // 扫描期间不并行探测，等扫完
-    }
 
     /* 每个状态用各自的采样间隔：
        READY   → PROBE_INTERVAL_MS（读卡探测拔卡）
@@ -242,12 +185,9 @@ void SdHotplug_Poll(void)
         /* ---- 没有卡：定期尝试重连 ---- */
         if (Music_ReinitStorage())
         {
-            // 重连成功：装列表。没有缓存则进入 SDH_SCANNING。
-            if (tryLoadPlaylistOrScan())
-            {
-                s_state = SDH_READY;
-                playlistReady();
-            }
+            s_state = SDH_READY;
+            Music_RestorePlayState();
+            UI_NotifyScreenRebuilt();
             SdHotplug_ShowToast("SD卡已插入");
         }
         // 失败则保持 SDH_ABSENT，等下一个周期再试。

@@ -8,7 +8,6 @@
 // 为什么挂在 lv_layer_top()：
 //   主界面在「进播放列表页」时会被整个删除，浮窗如果挂在 ui_Screen1 上
 //   就会跟着消失。lv_layer_top() 是屏幕之上的独立层，切屏不受影响 ——
-//   和 PlaylistTool 的进度弹窗用的是同一个套路。
 
 #ifndef PERF_OVERLAY_H
 #define PERF_OVERLAY_H

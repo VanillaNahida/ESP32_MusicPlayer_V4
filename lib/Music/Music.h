@@ -43,23 +43,9 @@ extern uint8_t pause_status;    // 暂停状态标志位
 void Music_Init();
 void Music_Loop();
 
-/* ============ 播放列表：加载 / 首次扫描 ============
-   Music_Init() 只负责起 SD 卡和请求通道，**不**碰播放列表 ——
-   因为首次使用要全卡扫描、而扫描需要显示进度界面，进度界面又依赖 LVGL，
-   而 Music_Init() 是在 lv_init() 之前调用的，那时还没有任何显示能力。
-
-   所以 setup() 的顺序是：
-       Music_Init();
-       ... lv_init() / ui_init() / PlaylistTool_Init() ...
-       if (!Music_LoadPlaylistCache())      // 有缓存 → 秒加载
-           PlaylistTool_RunFirstScan();     // 没缓存 → 带进度界面扫描
-   这样「首次使用扫描」和「按 BOOT 重建」走的是同一套代码和同一个界面。
-   =================================================== */
 
 // 存储卡是否已就绪
 bool Music_IsStorageReady();
-// 尝试直接载入播放列表缓存；返回 false 表示需要走一次全卡扫描
-bool Music_LoadPlaylistCache();
 
 /* ================= SD 卡热插拔支持 =================
    Music_Init() 开机时 init 了 SD；这里提供运行时探测 / 重连 / 清理，
@@ -85,7 +71,6 @@ void Music_HandleCardRemoved();
 
 // 函数声明
 bool isMusicFile(String name);
-void listMusicFiles(String dir);
 void parseLRC(const char *filename, struct LyricEntry *lyrics, size_t &lyricCount);
 void printLyrics(struct LyricEntry *lyrics, size_t lyricCount);
 uint8_t chartonumber(char charnumber);
@@ -129,6 +114,7 @@ void Music_SeekToMs(uint32_t ms);
 // 获取当前曲目内嵌的专辑封面（原始 JPEG 数据）；无封面时返回 false
 // revision 每换一张封面会变化，供 UI 判断是否需要重新解码显示
 bool Music_GetAlbumCover(const uint8_t **data, size_t *size, uint32_t *revision);
+const String &Music_SelectedPath(); // UI 线程使用，包含列表外点播
 void Music_PlayPath(const char *path);
 
 /* ================= 曲目详情（供「歌曲信息」弹层使用） =================
@@ -163,11 +149,6 @@ bool Music_GetCurrentTrackInfo(struct TrackInfo *info);
    已加 SPI 总线锁，可在 UI 线程直接调用。 */
 uint32_t Music_GetFileSize(const char *path);
 
-// 播放列表相关函数
-bool playlistExists();
-bool savePlaylist();
-bool loadPlaylist();
-void refreshPlaylist();
 
 /* ============ 供「文件浏览页」使用的路径/目录工具 ============
    放在这里而不是 UI 里：它们都要读 SD 卡，而 SD 访问必须走 SPI 总线锁
@@ -178,11 +159,6 @@ String Music_ParentDir(const String &path);
 // 取文件名（含扩展名）
 String Music_BaseName(const String &path);
 
-/* 在播放列表 musicFiles[] 里按完整路径找一首歌，返回下标；找不到返回 -1。
-   文件浏览页允许播放任何文件（包括上次重建之后才拷进卡、还没进播放列表的），
-   所以调用方需要知道「这首歌到底在不在列表里」：在就同步 music_i
-   （上一首/下一首才不会乱跳），不在就只当作一次独立播放。 */
-int Music_IndexOfPath(const char *path);
 
 /* ---------- 高效目录枚举（句柄式，支持增量/跨帧进行）----------
 
@@ -203,45 +179,13 @@ void Music_CloseDir(void *handle);
 bool allocateMusicArray(int size);
 void freeMusicArray();
 bool addMusicFile(String filePath);
-// 播放状态记忆函数
-bool savePlayState();
-bool loadPlayState();
-void Music_RestorePlayState();  // 恢复播放状态（UI初始化后调用）
-
-/* ================= 播放列表重建（增量扫描，带进度） =================
-
-   为什么要做成「增量」而不是一次性扫完：
-   全卡递归可能耗时几秒。如果写成一次阻塞调用，主循环就没法跑
-   lv_timer_handler()，进度条根本画不出来，界面看起来是死的。
-   拆成每轮只干一小段时间（budgetMs），主循环就能在两次 Music_RescanStep()
-   之间刷新进度条和文字，同时保持触摸响应。
-
-   ⚠ 重建**只做目录枚举 + 文件登记**，不解析任何 ID3、不生成歌词。
-     歌词（含 /lrc/<歌名>.lrc 的生成）全部推迟到真正播放某首歌的时候，
-     由 parseLrcFile() 顺带完成 —— 否则为了几十首可能永远不播的歌，
-     要把每首几百 KB 的标签都读一遍，重建会慢几十倍。
-
-   典型用法（见 src/PlaylistTool.cpp）：
-       Music_RescanBegin();
-       while (!Music_RescanStep(30)) { lv_timer_handler(); 更新进度条; }
-       Music_RescanEnd();                       // 落盘 + 收尾
-   中途放弃调用 Music_RescanAbort()（会重新载入 SD 上原有的列表）。
-   ==================================================================== */
-
-// 开始重建：停播放、清空当前列表、准备扫描队列
-void Music_RescanBegin();
-// 推进扫描最多 budgetMs 毫秒；返回 true 表示已扫完（此时列表已在内存里）
-bool Music_RescanStep(uint32_t budgetMs);
-// 扫描完成后的收尾：写二进制播放列表、复位索引与内嵌歌词缓存
-// 返回 true 表示列表已成功保存
-bool Music_RescanEnd();
-// 放弃扫描：丢弃半成品，重新载入 SD 上原有的播放列表
-void Music_RescanAbort();
-
-int Music_RescanPercent();              // 0..100
-const char *Music_RescanCurrentPath();  // 当前正在处理的条目（供 UI 显示）
-int Music_RescanFoundCount();           // 已发现的歌曲数
-bool Music_RescanSaveOk();              // 重建后的列表是否成功落盘
+// 最近播放按完整路径保存，索引 0 为最新。
+constexpr int HISTORY_LIMIT = 12;
+const String &Music_HistoryAt(int index);
+void Music_PollHistory();
+void Music_RestorePlayState();
+bool Music_PlayRecent(const String &path);
+void Music_CancelQueueRead();
 
 // 结构体定义
 struct LyricEntry

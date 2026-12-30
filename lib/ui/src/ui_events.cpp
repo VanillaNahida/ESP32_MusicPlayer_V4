@@ -53,7 +53,7 @@ void PlayClicked(lv_event_t *e)
 void NextClicke(lv_event_t *e)
 {
 	Music_Next();
-	if (pause_status) // 如果处于暂停状态，还保存暂停状态，只更新曲目信息
+	if (fileCount > 0 && pause_status) // 如果处于暂停状态，还保存暂停状态，只更新曲目信息
 	{
 		String fileName = musicFiles[music_i];
 		// 去掉路径，只保留文件名
@@ -195,7 +195,7 @@ void VolumeValueChange(lv_event_t *e)
 void PrevClicked(lv_event_t *e)
 {
 	Music_Prev();
-	if (pause_status)
+	if (fileCount > 0 && pause_status)
 	{
 		Music_Pause();
 		String fileName = musicFiles[music_i];
@@ -217,48 +217,9 @@ void PrevClicked(lv_event_t *e)
 	}
 }
 
-/*==================== 列表页 / 文件浏览页 ====================
-
-   两种模式共用同一套「可上下滑动的列表」：
-
-     右上角菜单图标 → PL_MODE_FLAT   当前的播放列表（musicFiles[]）
-     左上角返回图标 → PL_MODE_BROWSE 文件浏览：直接读卡，无视播放列表
-
-   ── 这里同时要成立三件事 ──
-
-   1) 列表要能一路滑到底，不再翻页。
-      但一个目录可能有几百首歌。如果给每条数据都建一个 LVGL 控件：
-        · 内存：一行（容器 + 图标 + 文字）约 400~500 字节，300 行就是
-          130 KB 以上，而 lv_conf.h 里的 LV_MEM_SIZE 只有 110 KB —— 直接 OOM；
-        · 速度：LVGL 滚动时会对**所有**子对象做一次坐标平移
-          （lv_obj_move_children_by 是递归的），几百行就是每帧上千个对象，
-          一滑就卡。
-      所以做成**虚拟列表：只渲染看得见的那几行**：
-        · 行对象固定 12 个（一屏 9 行 + 3 行余量），用完复用、只换内容；
-        · 滚动范围由一条 1px 宽的透明 “spacer” 撑出来（高 = 条数 × 行距），
-          行对象自己按 idx × 行距 绝对定位、永远落在 spacer 范围内 ——
-          于是内容尺寸是稳定的，不会因为「换了一批行」而抖动或回弹；
-        · 收到 LV_EVENT_SCROLL 时只算「最上面那行是第几条」，变了才重绑内容。
-          滚动过程中每帧只移动 12 行 ≈ 37 个对象，和列表总长无关。
-      结果：列表长度只影响内存里那份「名字数组」，不影响控件数量。
-
-   2) 进目录不能卡死。
-      真凶是 File::openNextFile()：它对**每一个条目**做一次按完整路径的 stat()，
-      而 FATFS 的按路径查找是从目录开头逐条扫的，于是遍历 n 个条目变成 O(n²)
-      —— 一个 277 首的目录要做约 3.8 万次目录项扫描。
-      现在改成 opendir/readdir（d_type 自带「是不是目录」，一次顺序扫描全拿到），
-      并且**分帧**进行：lv_timer 每 20ms 只看 48 个条目，
-      期间界面照常响应、能滑动、能退出。
-
-   3) 文件浏览页读的是**真实的卡**，不是上次扫描出来的播放列表。
-      所以「上次重建之后才拷进来的歌」在这里也能看到、能直接播。
-      只有点击时才会去 musicFiles[] 里对一次号：对得上就同步 music_i
-      （上一首/下一首才不会乱跳），对不上就当作一次独立播放。
-   =============================================================== */
-
 enum PlMode : uint8_t
 {
-	PL_MODE_FLAT = 0, // 当前播放列表
+	PL_MODE_HISTORY = 0, // 最近播放
 	PL_MODE_BROWSE	  // 文件浏览
 };
 
@@ -289,10 +250,10 @@ struct PlEntry
 
 // 增量枚举：每次 lv_timer 回调最多处理多少个目录项
 #define PL_ENTRIES_PER_TICK 48
-#define PL_SCAN_PERIOD_MS 20
+#define PL_SCAN_PERIOD_MS 10
 // 兜底上限，防止异常目录结构把内存/时间吃光
 #define PL_MAX_SCAN_ENTRIES 4000
-#define PL_MAX_ENTRIES 700
+#define PL_MAX_ENTRIES 1500
 
 /* 滚动范围 = 条数 × 行距。lv_conf.h 里已经把 LV_USE_LARGE_COORD 打开
    （int32 坐标），所以几千行都不会溢出；这个上限只是防「列表文件损坏、
@@ -305,7 +266,8 @@ static lv_obj_t *ui_plList = nullptr;	   // 滚动容器
 static lv_obj_t *ui_plPathLabel = nullptr; // 标题行
 static lv_obj_t *plSpacer = nullptr;	   // 撑出滚动范围的透明条
 
-static PlMode plMode = PL_MODE_FLAT;
+static PlMode plMode = PL_MODE_HISTORY;
+static bool plLocateSong = false;
 static String plCurrentDir = "/"; // 浏览模式：当前目录
 static std::vector<PlEntry> plEntries;
 static String plHintText; // 列表为空/正在读取时的提示语
@@ -353,12 +315,12 @@ static String plJoinPath(const String &dir, const String &name)
 // 浏览模式下，某个文件名是不是「正在播放的那首」
 static bool plFileIsCurrent(const String &name)
 {
-	if (fileCount <= 0 || music_i < 0 || music_i >= fileCount)
+	if (Music_SelectedPath().isEmpty())
 	{
 		return false;
 	}
-	return Music_ParentDir(musicFiles[music_i]) == plCurrentDir &&
-		   Music_BaseName(musicFiles[music_i]) == name;
+	return Music_ParentDir(Music_SelectedPath()) == plCurrentDir &&
+		   Music_BaseName(Music_SelectedPath()) == name;
 }
 
 /* ---------- 行对象 ---------- */
@@ -384,7 +346,7 @@ static lv_obj_t *plMakeRow(lv_obj_t *parent)
 	// 左：LVGL 自带的文件夹/文件/上一级图标（montserrat_14 里带了整套符号字形）
 	lv_obj_t *ico = lv_label_create(row);
 	lv_obj_set_style_text_font(ico, &lv_font_montserrat_14, LV_PART_MAIN);
-	lv_label_set_text(ico, LV_SYMBOL_FILE);
+	lv_label_set_text(ico, LV_SYMBOL_AUDIO);
 
 	// 右：名称
 	lv_obj_t *txt = lv_label_create(row);
@@ -402,7 +364,7 @@ static void plBindRow(lv_obj_t *row, int idx)
 	lv_obj_t *ico = lv_obj_get_child(row, 0);
 	lv_obj_t *txt = lv_obj_get_child(row, 1);
 
-	const char *symbol = LV_SYMBOL_FILE;
+	const char *symbol = LV_SYMBOL_AUDIO;
 	uint32_t icoCol = 0x7FD4FF;
 	uint32_t txtCol = 0xFFFFFF;
 	String name;
@@ -415,14 +377,14 @@ static void plBindRow(lv_obj_t *row, int idx)
 		txtCol = 0x8FB8CE;
 		name = plHintText;
 	}
-	else if (plMode == PL_MODE_FLAT)
+	else if (plMode == PL_MODE_HISTORY)
 	{
-		if (idx < 0 || idx >= fileCount)
+		if (idx < 0 || idx >= plRowTotal)
 		{
 			return;
 		}
-		name = plDisplayName(musicFiles[idx]);
-		if (idx == music_i)
+		name = plDisplayName(plEntries[idx].name);
+		if (plEntries[idx].name == Music_SelectedPath())
 		{
 			symbol = LV_SYMBOL_AUDIO;
 			icoCol = 0xFF8080;
@@ -453,7 +415,7 @@ static void plBindRow(lv_obj_t *row, int idx)
 		else
 		{
 			// 文件浏览里保留扩展名：这是文件管理器，.flac/.mp3 本身是信息
-			symbol = LV_SYMBOL_FILE;
+			symbol = LV_SYMBOL_AUDIO;
 			name = it.name;
 			if (plFileIsCurrent(it.name))
 			{
@@ -555,9 +517,9 @@ static void plUpdateCaption(void)
 	{
 		return;
 	}
-	if (plMode == PL_MODE_FLAT)
+	if (plMode == PL_MODE_HISTORY)
 	{
-		lv_label_set_text_fmt(ui_plPathLabel, "全部歌曲（共 %d 首）", fileCount);
+		lv_label_set_text_fmt(ui_plPathLabel, "最近播放（共 %d 首）", plRowTotal);
 		return;
 	}
 
@@ -583,6 +545,8 @@ static void plUpdateCaption(void)
 
 static void plFinishPlay(void)
 {
+	// 列表外点播和重新点播都可能保持原索引，仍需刷新整首歌。
+	music_prev_i = -1;
 	pause_status = 0;
 	// 明确的「我要听这首」动作，同时取消暂停意图，
 	// 否则上一首的暂停会被带过来，看起来就像「选了但没反应」。
@@ -600,16 +564,14 @@ static void plActivate(lv_event_t *e)
 		return;
 	}
 
-	if (plMode == PL_MODE_FLAT)
+	if (plMode == PL_MODE_HISTORY)
 	{
-		if (idx >= fileCount)
+		if (idx >= plRowTotal) return;
+		if (!Music_PlayRecent(plEntries[idx].name))
 		{
+			lv_label_set_text(ui_plPathLabel, "文件不可用，请检查 SD 卡");
 			return;
 		}
-		music_prev_i = music_i;
-		music_i = idx;
-		Music_PlayPath(musicFiles[idx].c_str());
-		savePlayState();
 		plFinishPlay();
 		return;
 	}
@@ -632,26 +594,27 @@ static void plActivate(lv_event_t *e)
 		return;
 	}
 
-	// 文件：拼出完整路径再播
-	String full = plJoinPath(plCurrentDir, it.name);
-	const int found = Music_IndexOfPath(full.c_str());
-	if (found >= 0)
+	// 目录已排序，直接沿用可见顺序，避免再次读卡。
+	if (!Music_IsStorageReady()) return;
+	Music_CancelQueueRead();
+	int first = idx;
+	while (first > 0 && plEntries[first - 1].kind == PL_KIND_FILE) --first;
+	if (!allocateMusicArray(plRowTotal - first))
 	{
-		music_prev_i = music_i;
-		music_i = found;
+		lv_label_set_text(ui_plPathLabel, "内存不足");
+		return;
 	}
-	else
+	for (int i = first; i < plRowTotal; ++i)
 	{
-		/* 不在播放列表里（比如上次重建之后才拷进来的歌）：不动 music_i，
-		   也不写播放状态 —— 否则下次开机 loadPlayState() 会拿一个对不上号的
-		   索引去恢复，听起来就是「开机放了另一首歌」。 */
-		Serial.printf("[PL] 该文件不在播放列表中，作为独立曲目播放：%s\n", full.c_str());
+		if (!addMusicFile(plJoinPath(plCurrentDir, plEntries[i].name)))
+		{
+			freeMusicArray();
+			lv_label_set_text(ui_plPathLabel, "无法读取歌曲路径");
+			return;
+		}
 	}
-	Music_PlayPath(full.c_str());
-	if (found >= 0)
-	{
-		savePlayState();
-	}
+	music_i = idx - first;
+	Music_PlayPath(musicFiles[music_i].c_str());
 	plFinishPlay();
 }
 
@@ -740,7 +703,8 @@ static void plScanAbort(void)
 static void plScanTick(lv_timer_t *t)
 {
 	int processed = 0;
-	while (processed < PL_ENTRIES_PER_TICK)
+	uint32_t start = millis();
+	while (processed < PL_ENTRIES_PER_TICK && millis() - start < 6)
 	{
 		String name;
 		bool isDir = false;
@@ -804,6 +768,23 @@ static void plScanFinish(void)
 	plUpdateCaption();
 	plRefreshWindow(true);
 
+	// 虚拟列表必须等排序和占位条布局完成后才能定位。
+	if (plLocateSong)
+	{
+		plLocateSong = false;
+		const String name = Music_BaseName(Music_SelectedPath());
+		for (int i = 0; i < plRowTotal && i < PL_MAX_ROWS_TOTAL; ++i)
+		{
+			if (plEntries[i].kind != PL_KIND_FILE || plEntries[i].name != name)
+				continue;
+			lv_obj_update_layout(ui_plList);
+			int y = i * PL_ROW_H - (lv_obj_get_content_height(ui_plList) - PL_ROW_H) / 2;
+			lv_obj_scroll_to_y(ui_plList, y > 0 ? y : 0, LV_ANIM_OFF);
+			plRefreshWindow(true);
+			break;
+		}
+	}
+
 	Serial.printf("目录: %s  共 %d 项%s\n",
 				  plCurrentDir.c_str(), plRowTotal,
 				  plScanTruncated ? "（已达上限，部分内容未列出）" : "");
@@ -812,6 +793,7 @@ static void plScanFinish(void)
 // 打开某个目录（浏览模式）
 static void plOpenDirInBrowse(const String &dir)
 {
+	plLocateSong = false;
 	String d = dir;
 	if (d.length() == 0)
 	{
@@ -926,31 +908,29 @@ static void plOpen(PlMode mode)
 
 	plLogMem("打开列表页: 框架就绪");
 
-	if (plMode == PL_MODE_FLAT)
+	if (plMode == PL_MODE_HISTORY)
 	{
-		/* 播放列表模式：数据就是 musicFiles[]，不读卡、不建索引、不复制名字，
-		   所以哪怕几千首也只是「内存里已经有的那份数组」。 */
-		plRowTotal = (fileCount > 0) ? fileCount : 0;
-		if (plRowTotal == 0)
+		// 快照可避免后台成功装载时，历史顺序改变导致点错歌曲。
+		plEntries.clear();
+		for (int i = 0; i < HISTORY_LIMIT; ++i)
 		{
-			plHintText = "（播放列表是空的，按 BOOT 键重建）";
+			const String &path = Music_HistoryAt(i);
+			if (path.isEmpty()) break;
+			PlEntry e;
+			e.kind = PL_KIND_FILE;
+			e.name = path;
+			plEntries.push_back(e);
 		}
+		plRowTotal = plEntries.size();
+		if (!plRowTotal) plHintText = "暂无播放记录";
 		plUpdateCaption();
 		plRefreshWindow(true);
-
-		// 直接停在正在播放的那首附近，省得每次都要自己找
-		if (fileCount > 0 && music_i >= 0 && music_i < fileCount)
-		{
-			// 先把布局算一遍，否则滚动范围还是 0，scroll_to 会被夹回顶部
-			lv_obj_update_layout(ui_plList);
-			lv_obj_scroll_to_y(ui_plList, (music_i - PL_VIEW_ROWS / 2) * PL_ROW_H, LV_ANIM_OFF);
-			plRefreshWindow(true);
-		}
 	}
 	else
 	{
-		// 文件浏览：每次从根目录开始，行为可预期
-		plOpenDirInBrowse("/");
+		const String &path = Music_SelectedPath();
+		plOpenDirInBrowse(path.isEmpty() ? String("/") : Music_ParentDir(path));
+		plLocateSong = plScanHandle && !path.isEmpty();
 	}
 
 	plLogMem("打开列表页: 列表已填充");
@@ -968,11 +948,11 @@ static void plOpen(PlMode mode)
 	plLogMem("打开列表页: 完成");
 }
 
-/* 右上角菜单图标：当前播放列表
+/* 右上角菜单图标：最近播放
    注意：这个函数名被 SquareLine 生成的 ui.c 调用，不要改名。 */
 void PlayListButtonClicked(lv_event_t *e)
 {
-	plOpen(PL_MODE_FLAT);
+	plOpen(PL_MODE_HISTORY);
 }
 
 /* 左上角返回图标：文件浏览页（直接读卡，无视播放列表） */
